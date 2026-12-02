@@ -1,0 +1,10 @@
+{
+  "name": "permission-classifier",
+  "displayName": "Permission Classifier",
+  "version": "0.1.0",
+  "description": "LLM-based PreToolUse permission classifier using conversation context, user intent, and a configurable multi-backend fallback chain.",
+  "author": "velazcod",
+  "homepage": "https://github.com/velazcod/agy-plugins/tree/main/plugins/permission-classifier",
+  "repository": "https://github.com/velazcod/agy-plugins",
+  "logo": "assets/logo.png"
+}

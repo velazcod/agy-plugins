@@ -1,0 +1,60 @@
+{
+  "safeDecision": "auto_approve",
+  "envFiles": [
+    "~/.gemini/config/permission-classifier.env"
+  ],
+  "fastAllowTools": [
+    "read_file",
+    "view_file",
+    "view_file_outline",
+    "view_code_item",
+    "find_by_name",
+    "grep_search",
+    "list_dir",
+    "list_resources",
+    "read_resource",
+    "read_terminal",
+    "command_status",
+    "search_web",
+    "search_marketplace",
+    "list_plugin_accounts",
+    "list_permissions",
+    "ask_question",
+    "notify_user",
+    "task_boundary",
+    "update_focus",
+    "update_steps"
+  ],
+  "fastAllowSandboxedCommands": true,
+  "fastAllowInWorkspaceWriteTools": [
+    "edit_file",
+    "write_file",
+    "replace_file_content",
+    "multi_replace_file_content",
+    "write_to_file"
+  ],
+  "autoApproveReadRoots": [
+    "~/.gemini/config/skills",
+    "~/.gemini/antigravity/builtin/skills",
+    "~/.gemini/config/plugins"
+  ],
+  "fastAllowMcpServers": [],
+  "jevThresholds": {
+    "allowMinSafeProb": 0.62,
+    "allowMinIntentAlign": 0.40,
+    "allowMaxSecretRisk": 0.35,
+    "sandboxedAllowMaxSecretRisk": 0.60,
+    "allowMaxDestructiveRisk": 0.45,
+    "benignSandboxedMinSafeProb": 0.95,
+    "benignSandboxedMinIntentAlign": 0.20,
+    "benignSandboxedMaxSecretRisk": 0.15,
+    "benignSandboxedMaxDestructiveRisk": 0.15,
+    "denyMinHardBlockProb": 0.80,
+    "denyMinSecretRisk": 0.85
+  },
+  "backends": [],
+  "auditLog": {
+    "enabled": true,
+    "fallbackPath": "~/.gemini/config/permission-classifier-audit.jsonl"
+  }
+}

@@ -1,0 +1,16 @@
+{
+  "permission-classifier": {
+    "PreToolUse": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 ./hooks/classify.py",
+            "timeout": 28
+          }
+        ]
+      }
+    ]
+  }
+}
