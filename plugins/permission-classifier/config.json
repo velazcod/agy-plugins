@@ -23,8 +23,12 @@
     "notify_user",
     "task_boundary",
     "update_focus",
-    "update_steps"
+    "update_steps",
+    "send_message",
+    "post_message",
+    "enter_plan_mode"
   ],
+  "extraFastAllowTools": [],
   "fastAllowSandboxedCommands": true,
   "fastAllowInWorkspaceWriteTools": [
     "edit_file",
@@ -38,7 +42,9 @@
     "~/.gemini/antigravity/builtin/skills",
     "~/.gemini/config/plugins"
   ],
+  "extraAutoApproveReadRoots": [],
   "fastAllowMcpServers": [],
+  "customPolicyRules": [],
   "jevThresholds": {
     "allowMinSafeProb": 0.62,
     "allowMinIntentAlign": 0.40,

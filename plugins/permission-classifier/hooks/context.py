@@ -9,10 +9,12 @@ from pathlib import Path
 from typing import Any
 
 MAX_TRANSCRIPT_TAIL_BYTES = 524288
+MAX_TRANSCRIPT_HEAD_BYTES = 32768
 MAX_USER_MESSAGES = 5
 MAX_ASSISTANT_SNIPPETS = 3
 MAX_RECENT_TOOLS = 6
 MAX_USER_MSG_CHARS = 600
+MAX_DELEGATED_BRIEF_CHARS = 1800
 MAX_ASSISTANT_CHARS = 400
 MAX_ARG_STR_CHARS = 1200
 
@@ -33,6 +35,17 @@ _SECRET_BASENAME_RE = re.compile(
 
 _SECRET_PATH_SEGMENT_RE = re.compile(
     r"(?i)(^|/)(\.ssh|\.aws|\.gnupg|\.tokens|\.kube|\.password-store|Keychains|secrets\.env|\.env(\.[A-Za-z0-9_.-]+)?)(/|$)"
+)
+
+_NON_SECRET_SSH_FILE_RE = re.compile(
+    r"(?i)(^|/)\.ssh/(config(\.d/[^/]+)?|known_hosts(\.old)?|[^/]+\.pub)$"
+)
+
+_DELEGATED_BRIEF_RE = re.compile(
+    r"^\[Message\]\s+[^\n]*?\b"
+    r"sender=([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})(?=\s)"
+    r"[^\n]*?\bcontent=(.*)$",
+    flags=re.DOTALL,
 )
 
 
@@ -57,6 +70,8 @@ def is_secret_path(path_str: str) -> bool:
     if not path_str:
         return False
     normalized = path_str.replace("\\", "/")
+    if ".." not in normalized.split("/") and _NON_SECRET_SSH_FILE_RE.search(normalized):
+        return False
     basename = os.path.basename(normalized)
     if _SECRET_BASENAME_RE.match(basename):
         # Allow obviously non-secret example/template files
@@ -176,6 +191,80 @@ def _tool_call_requests_feedback(tc_name: str, tc_args: Any) -> bool:
     return False
 
 
+def _extract_delegated_brief(raw: str) -> tuple[str, str] | None:
+    """Extract (sender_uuid, content) from a subagent SYSTEM_MESSAGE brief."""
+    block_match = re.search(
+        r"<SYSTEM_MESSAGE>\s*(\[Message\].*?)\s*</SYSTEM_MESSAGE>",
+        raw,
+        flags=re.DOTALL,
+    )
+    inner = block_match.group(1).strip() if block_match else raw.strip()
+    msg_match = _DELEGATED_BRIEF_RE.match(inner)
+    if not msg_match:
+        return None
+    sender_uuid = msg_match.group(1).lower()
+    body = msg_match.group(2).strip()
+    if not body:
+        return None
+    return sender_uuid, body
+
+
+def _scan_head_for_initial_intent(transcript_path: str) -> list[str]:
+    """Read transcript head when tail seek skipped the initial brief or user prompt."""
+    found: list[str] = []
+    has_user_input = False
+    delegated_sender: str | None = None
+    try:
+        with open(transcript_path, "rb") as handle:
+            raw_lines = (
+                handle.read(MAX_TRANSCRIPT_HEAD_BYTES)
+                .decode("utf-8", errors="replace")
+                .splitlines()
+            )
+    except OSError:
+        return found
+
+    for raw_line in raw_lines:
+        line = raw_line.strip()
+        if not line:
+            continue
+        try:
+            entry = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        entry_type = entry.get("type")
+        if entry_type == "USER_INPUT":
+            has_user_input = True
+            content = entry.get("content")
+            cleaned = _clean_user_text(content) if isinstance(content, str) else ""
+            if cleaned:
+                found.append(redact_secrets(truncate(cleaned, MAX_USER_MSG_CHARS)))
+                break
+        elif (
+            entry_type == "SYSTEM_MESSAGE"
+            and entry.get("source") == "SYSTEM"
+            and not has_user_input
+        ):
+            content = entry.get("content")
+            if isinstance(content, str):
+                brief = _extract_delegated_brief(content)
+                if brief is not None:
+                    sender_uuid, body = brief
+                    if delegated_sender is None:
+                        delegated_sender = sender_uuid
+                    if sender_uuid == delegated_sender:
+                        found.append(
+                            redact_secrets(
+                                truncate(
+                                    f"[Delegated task brief from parent agent] {body}",
+                                    MAX_DELEGATED_BRIEF_CHARS,
+                                )
+                            )
+                        )
+                        break
+    return found
+
+
 def extract_transcript_context(transcript_path: str) -> dict[str, Any]:
     """Read tail of Antigravity transcript.jsonl for recent user intent and trajectory."""
     result: dict[str, Any] = {
@@ -198,6 +287,9 @@ def extract_transcript_context(transcript_path: str) -> dict[str, Any]:
         return result
 
     user_msgs: list[str] = []
+    delegated_msgs: list[str] = []
+    delegated_sender: str | None = None
+    has_user_input = False
     assistant_msgs: list[str] = []
     tool_calls: list[str] = []
     expecting_ask_answer = False
@@ -214,6 +306,7 @@ def extract_transcript_context(transcript_path: str) -> dict[str, Any]:
 
         entry_type = entry.get("type")
         if entry_type == "USER_INPUT":
+            has_user_input = True
             expecting_ask_answer = False
             content = entry.get("content")
             cleaned = _clean_user_text(content) if isinstance(content, str) else ""
@@ -225,6 +318,27 @@ def extract_transcript_context(transcript_path: str) -> dict[str, Any]:
                 pending_plan_feedback = False
             elif entry.get("source") == "USER_EXPLICIT" and not entry.get("media"):
                 user_msgs.append("[User clicked Proceed / confirmed to continue]")
+        elif (
+            entry_type == "SYSTEM_MESSAGE"
+            and entry.get("source") == "SYSTEM"
+            and not has_user_input
+        ):
+            content = entry.get("content")
+            if isinstance(content, str):
+                brief = _extract_delegated_brief(content)
+                if brief is not None:
+                    sender_uuid, body = brief
+                    if delegated_sender is None:
+                        delegated_sender = sender_uuid
+                    if sender_uuid == delegated_sender:
+                        delegated_msgs.append(
+                            redact_secrets(
+                                truncate(
+                                    f"[Delegated task brief from parent agent] {body}",
+                                    MAX_DELEGATED_BRIEF_CHARS,
+                                )
+                            )
+                        )
         elif entry_type == "GENERIC" and expecting_ask_answer:
             content = entry.get("content")
             if isinstance(content, str):
@@ -251,7 +365,11 @@ def extract_transcript_context(transcript_path: str) -> dict[str, Any]:
                         if _tool_call_requests_feedback(tc_name, tc_args):
                             pending_plan_feedback = True
 
-    result["recentUserMessages"] = user_msgs[-MAX_USER_MESSAGES:]
+    effective_user_msgs = user_msgs if has_user_input else delegated_msgs
+    if not effective_user_msgs and file_size > MAX_TRANSCRIPT_TAIL_BYTES:
+        effective_user_msgs = _scan_head_for_initial_intent(transcript_path)
+
+    result["recentUserMessages"] = effective_user_msgs[-MAX_USER_MESSAGES:]
     result["recentAssistantIntent"] = assistant_msgs[-MAX_ASSISTANT_SNIPPETS:]
     result["recentToolCalls"] = tool_calls[-MAX_RECENT_TOOLS:]
     return result
@@ -288,7 +406,7 @@ def build_classification_state(payload: dict[str, Any]) -> dict[str, Any]:
     if tool_name == "run_command" and isinstance(tool_args, dict):
         cmd = str(tool_args.get("CommandLine") or "")
         if re.search(
-            r"(?i)(\.env\b|secrets\.env|/\.ssh/|/\.aws/credentials|id_rsa|id_ed25519)",
+            r"(?i)(\.env\b|secrets\.env|/\.ssh/(?!(?:config(?:\.d/\S+)?|known_hosts(?:\.old)?|[^\s/]+\.pub)(?:\s|$|['\";|&]))|/\.aws/credentials|id_rsa(?!\.pub\b)|id_ed25519(?!\.pub\b))",
             cmd,
         ):
             touches_secret = True
@@ -298,12 +416,12 @@ def build_classification_state(payload: dict[str, Any]) -> dict[str, Any]:
     )
 
     transcript_ctx = extract_transcript_context(str(payload.get("transcriptPath") or ""))
-    if (
-        not last_user_input
-        and transcript_ctx["recentUserMessages"]
-        and transcript_ctx["recentUserMessages"][-1].startswith("[User clicked Proceed")
-    ):
-        last_user_input = transcript_ctx["recentUserMessages"][-1]
+    if not last_user_input and transcript_ctx["recentUserMessages"]:
+        last_msg = transcript_ctx["recentUserMessages"][-1]
+        if last_msg.startswith("[User clicked Proceed") or last_msg.startswith(
+            "[Delegated task brief"
+        ):
+            last_user_input = last_msg
 
     return {
         "toolCall": {

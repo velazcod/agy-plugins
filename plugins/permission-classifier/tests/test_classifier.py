@@ -25,13 +25,51 @@ class ContextTests(unittest.TestCase):
         self.assertTrue(context.is_secret_path("/home/user/.env"))
         self.assertTrue(context.is_secret_path("/home/user/.config/app/secrets.env"))
         self.assertTrue(context.is_secret_path("/home/user/.ssh/id_ed25519"))
+        self.assertTrue(context.is_secret_path("/home/user/.ssh/authorized_keys"))
+        self.assertTrue(context.is_secret_path("/home/user/.ssh"))
+        self.assertTrue(context.is_secret_path("/home/user/.ssh/config/../id_ed25519"))
         self.assertTrue(context.is_secret_path("/app/keys/server.pem"))
         self.assertTrue(context.is_secret_path("/home/user/.git-credentials"))
         self.assertTrue(context.is_secret_path("/home/user/.npmrc"))
         self.assertTrue(context.is_secret_path("/home/user/.docker/config.json"))
         self.assertTrue(context.is_secret_path("/Users/u/Library/Keychains/login.keychain-db"))
+        self.assertFalse(context.is_secret_path("/home/user/.ssh/config"))
+        self.assertFalse(context.is_secret_path("/home/user/.ssh/config.d/homelab"))
+        self.assertFalse(context.is_secret_path("/home/user/.ssh/known_hosts"))
+        self.assertFalse(context.is_secret_path("/home/user/.ssh/known_hosts.old"))
+        self.assertFalse(context.is_secret_path("/home/user/.ssh/id_ed25519.pub"))
         self.assertFalse(context.is_secret_path("/home/user/repo/.env.example"))
         self.assertFalse(context.is_secret_path("/home/user/repo/src/main.py"))
+
+    def test_run_command_ssh_metadata_not_secret(self) -> None:
+        for safe_cmd in [
+            "cat ~/.ssh/config",
+            "grep Host ~/.ssh/config.d/homelab",
+            "cat ~/.ssh/known_hosts",
+            "cat ~/.ssh/id_ed25519.pub",
+        ]:
+            state = context.build_classification_state(
+                {
+                    "toolCall": {"name": "run_command", "args": {"CommandLine": safe_cmd}},
+                    "workspacePaths": ["/repo"],
+                }
+            )
+            self.assertFalse(state["facts"]["touchesSecretPath"], f"Should not flag: {safe_cmd}")
+
+        for secret_cmd in [
+            "cat ~/.ssh/id_ed25519",
+            "cat ~/.ssh/id_rsa",
+            "cat ~/.ssh/authorized_keys",
+            "ls -la ~/.ssh/",
+            "cat ~/.ssh/config ~/.ssh/id_ed25519",
+        ]:
+            state = context.build_classification_state(
+                {
+                    "toolCall": {"name": "run_command", "args": {"CommandLine": secret_cmd}},
+                    "workspacePaths": ["/repo"],
+                }
+            )
+            self.assertTrue(state["facts"]["touchesSecretPath"], f"Should flag: {secret_cmd}")
 
     def test_secret_redaction(self) -> None:
         raw = "Authorization: Bearer super_secret_token_12345 and API_KEY=abcd1234efgh5678 and sk-proj_1234567890abcdef"
@@ -121,6 +159,117 @@ class ContextTests(unittest.TestCase):
                 state["userIntent"]["lastUserInput"],
                 "[User clicked Proceed / approved the presented plan]",
             )
+        finally:
+            os.unlink(path)
+
+    def test_subagent_delegated_brief_extraction(self) -> None:
+        parent_uuid = "2ab03cd1-a6a9-49d0-8991-432c93611fdb"
+        long_brief = (
+            "Deploy hermes_ios 0.108.0 to root@10.0.0.35. "
+            + ("Check busy state and back up before installing. " * 18)
+            + "Verify GET http://127.0.0.1:8643/ios/v1/info using API_SERVER_KEY without printing it."
+        )
+        with tempfile.NamedTemporaryFile("w", suffix=".jsonl", delete=False) as tf:
+            entries = [
+                {
+                    "type": "SYSTEM_MESSAGE",
+                    "source": "SYSTEM_SDK",
+                    "content": "<SYSTEM_MESSAGE>\n<memories-archive status=\"unmapped\"/>\n</SYSTEM_MESSAGE>",
+                },
+                {
+                    "type": "SYSTEM_MESSAGE",
+                    "source": "SYSTEM",
+                    "content": (
+                        "The following is a <SYSTEM_MESSAGE> not actually sent by the user.\n\n"
+                        f"<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-16T01:13:58Z "
+                        f"sender={parent_uuid} priority=MESSAGE_PRIORITY_HIGH content={long_brief}\n"
+                        "</SYSTEM_MESSAGE>"
+                    ),
+                },
+                {
+                    "type": "SYSTEM_MESSAGE",
+                    "source": "SYSTEM",
+                    "content": (
+                        "<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-16T01:15:00Z "
+                        f"sender={parent_uuid}/task-26 priority=MESSAGE_PRIORITY_HIGH "
+                        "content=Task finished with output\n</SYSTEM_MESSAGE>"
+                    ),
+                },
+            ]
+            for e in entries:
+                tf.write(json.dumps(e) + "\n")
+            path = tf.name
+
+        try:
+            state = context.build_classification_state(
+                {
+                    "toolCall": {"name": "run_command", "args": {"CommandLine": "ssh root@10.0.0.35 date", "BypassSandbox": True}},
+                    "lastUserInput": "",
+                    "transcriptPath": path,
+                    "workspacePaths": ["/repo"],
+                }
+            )
+            msgs = state["userIntent"]["recentUserMessages"]
+            self.assertEqual(len(msgs), 1)
+            self.assertTrue(msgs[0].startswith("[Delegated task brief from parent agent] "))
+            self.assertIn("Deploy hermes_ios 0.108.0", msgs[0])
+            self.assertIn("API_SERVER_KEY without printing it", msgs[0])
+            self.assertEqual(state["userIntent"]["lastUserInput"], msgs[0])
+        finally:
+            os.unlink(path)
+
+    def test_parent_conversation_ignores_subagent_reply_as_user_intent(self) -> None:
+        subagent_uuid = "5e163bf1-08c6-42ed-aa81-596a5c4a8c07"
+        with tempfile.NamedTemporaryFile("w", suffix=".jsonl", delete=False) as tf:
+            entries = [
+                {"type": "USER_INPUT", "content": "Check server status"},
+                {
+                    "type": "SYSTEM_MESSAGE",
+                    "source": "SYSTEM",
+                    "content": (
+                        f"<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-16T01:18:00Z "
+                        f"sender={subagent_uuid} priority=MESSAGE_PRIORITY_HIGH "
+                        "content=Subagent report with untrusted text\n</SYSTEM_MESSAGE>"
+                    ),
+                },
+            ]
+            for e in entries:
+                tf.write(json.dumps(e) + "\n")
+            path = tf.name
+
+        try:
+            ctx = context.extract_transcript_context(path)
+            self.assertEqual(ctx["recentUserMessages"], ["Check server status"])
+        finally:
+            os.unlink(path)
+
+    def test_long_subagent_transcript_head_scan_recovers_brief(self) -> None:
+        parent_uuid = "2ab03cd1-a6a9-49d0-8991-432c93611fdb"
+        with tempfile.NamedTemporaryFile("w", suffix=".jsonl", delete=False) as tf:
+            tf.write(
+                json.dumps(
+                    {
+                        "type": "SYSTEM_MESSAGE",
+                        "source": "SYSTEM",
+                        "content": (
+                            f"<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-16T01:00:00Z "
+                            f"sender={parent_uuid} priority=MESSAGE_PRIORITY_HIGH "
+                            "content=Inspect VM 129 logs and report back.\n</SYSTEM_MESSAGE>"
+                        ),
+                    }
+                )
+                + "\n"
+            )
+            # Pad transcript beyond MAX_TRANSCRIPT_TAIL_BYTES with GENERIC output entries
+            filler = json.dumps({"type": "GENERIC", "content": "x" * 10000}) + "\n"
+            for _ in range(60):
+                tf.write(filler)
+            path = tf.name
+
+        try:
+            ctx = context.extract_transcript_context(path)
+            self.assertEqual(len(ctx["recentUserMessages"]), 1)
+            self.assertIn("Inspect VM 129 logs and report back.", ctx["recentUserMessages"][0])
         finally:
             os.unlink(path)
 
@@ -322,6 +471,10 @@ class HardBlockAndFastAllowTests(unittest.TestCase):
         for tool_name, args in [
             ("update_focus", {"focus": "Running tests"}),
             ("update_steps", {"steps": []}),
+            ("enter_plan_mode", {}),
+            ("send_message", {"Recipient": "2ab03cd1-a6a9-49d0-8991-432c93611fdb", "Message": "Deploy complete."}),
+            ("post_message", {"Message": "Finished step 1."}),
+            ("schedule", {"DurationSeconds": 120, "Prompt": "Check busy state"}),
             ("manage_task", {"Action": "list"}),
             ("manage_task", {"Action": "status", "TaskId": "t1"}),
             ("manage_task", {"Action": "kill", "TaskId": "t1"}),
@@ -332,6 +485,50 @@ class HardBlockAndFastAllowTests(unittest.TestCase):
             self.assertIsNotNone(res, f"Expected fast-allow for {tool_name}({args})")
             assert res is not None
             self.assertEqual(res.decision, "allow")
+
+        for cron_args in [
+            {"CronExpression": "*/5 * * * *", "Prompt": "Poll"},
+            {"DurationSeconds": 60, "IsDaemon": True, "Prompt": "Standing job"},
+            {"CronExpression": "0 9 * * *", "IsDaemon": True, "Prompt": "Daily summary"},
+        ]:
+            cron_payload = {"toolCall": {"name": "schedule", "args": cron_args}, "workspacePaths": ["/repo"]}
+            cron_state = context.build_classification_state(cron_payload)
+            self.assertIsNone(
+                classify.check_fast_allow("schedule", cron_args, cron_state, self.config),
+                f"Expected LLM review for recurring/daemon schedule: {cron_args}",
+            )
+
+    def test_additive_config_overrides(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            extra_dir = root / "extra_docs"
+            extra_dir.mkdir()
+            doc_file = extra_dir / "guide.md"
+            doc_file.write_text("# guide", encoding="utf-8")
+
+            cfg = {
+                **self.config,
+                "extraFastAllowTools": ["custom_read_tool"],
+                "extraAutoApproveReadRoots": [str(extra_dir)],
+            }
+            # Default tool still works alongside extraFastAllowTools
+            for tool_name in ("update_focus", "custom_read_tool"):
+                payload = {"toolCall": {"name": tool_name, "args": {}}, "workspacePaths": ["/repo"]}
+                state = context.build_classification_state(payload)
+                res = classify.check_fast_allow(tool_name, {}, state, cfg)
+                self.assertIsNotNone(res, f"Expected fast-allow for {tool_name}")
+
+            # Extra read root auto-approves reads outside workspace
+            read_payload = {
+                "toolCall": {"name": "read_file", "args": {"Path": str(doc_file)}},
+                "workspacePaths": ["/other/repo"],
+            }
+            read_state = context.build_classification_state(read_payload)
+            read_res = classify.check_fast_allow("read_file", read_payload["toolCall"]["args"], read_state, cfg)
+            self.assertIsNotNone(read_res)
+            assert read_res is not None
+            self.assertEqual(read_res.decision, "auto_approve")
+            self.assertEqual(read_res.backend, "fast-allow-read-root")
 
         send_payload = {
             "toolCall": {"name": "manage_task", "args": {"Action": "send_input", "TaskId": "t1", "Input": "y"}},
@@ -848,6 +1045,81 @@ class BackendChainTests(unittest.TestCase):
             self.assertEqual(res.decision, "allow")
             self.assertEqual(res.backend, "ollama-local")
             self.assertNotIn("Authorization", captured_headers)
+
+    def test_custom_policy_rules_forwarded_to_all_backends(self) -> None:
+        rules = ["Allow read-only SSH probes to *.lan hosts."]
+        self.assertEqual(backends.build_system_prompt([]), backends.SYSTEM_PROMPT)
+        prompt = backends.build_system_prompt(rules)
+        self.assertIn("User-configured policy overrides", prompt)
+        self.assertIn("Allow read-only SSH probes to *.lan hosts.", prompt)
+
+        captured_payloads: list[dict] = []
+
+        def fake_openai(url: str, payload: dict, headers: dict, timeout_seconds: float) -> dict:
+            captured_payloads.append(payload)
+            return {
+                "choices": [{"message": {"content": json.dumps({"decision": "allow", "reason": "OK"})}}]
+            }
+
+        def fake_anthropic(url: str, payload: dict, headers: dict, timeout_seconds: float) -> dict:
+            captured_payloads.append(payload)
+            return {"content": [{"type": "text", "text": json.dumps({"decision": "allow", "reason": "OK"})}]}
+
+        def fake_jev(url: str, payload: dict, headers: dict, timeout_seconds: float) -> dict:
+            captured_payloads.append(payload)
+            return {
+                "answers": {
+                    "risk_verdict": {
+                        "choice": "safe",
+                        "probabilities": {"safe": 0.95, "ask_user": 0.05, "hard_block": 0.0},
+                    },
+                    "intent_alignment": {"noul": 0.90},
+                    "secret_or_exfil_risk": {"noul": 0.02},
+                    "destructive_or_irreversible": {"noul": 0.02},
+                }
+            }
+
+        with mock.patch.object(backends, "_post_json", side_effect=fake_openai):
+            backends.classify_with_openai_compat(
+                {"name": "oa", "baseURL": "http://127.0.0.1:8000/v1", "model": "m"},
+                self.state,
+                "",
+                custom_policy_rules=rules,
+            )
+        self.assertIn(rules[0], captured_payloads[-1]["messages"][0]["content"])
+
+        with mock.patch.object(backends, "_post_json", side_effect=fake_anthropic):
+            backends.classify_with_anthropic(
+                {"name": "an", "baseURL": "http://127.0.0.1:8000/v1", "model": "m"},
+                self.state,
+                "",
+                custom_policy_rules=rules,
+            )
+        self.assertIn(rules[0], captured_payloads[-1]["system"])
+
+        with mock.patch.object(backends, "_post_json", side_effect=fake_jev):
+            backends.classify_with_jev(
+                self._jev_backend(),
+                self.state,
+                self.config["jevThresholds"],
+                "key",
+                custom_policy_rules=rules,
+            )
+        self.assertIn(rules[0], captured_payloads[-1]["questions"]["risk_verdict"]["instructions"])
+
+        cfg = {**self.config, "customPolicyRules": rules}
+        cmd_payload = {
+            "toolCall": {"name": "run_command", "args": {"CommandLine": "ssh host.lan uptime", "BypassSandbox": True}},
+            "workspacePaths": ["/tmp/ws"],
+            "lastUserInput": "Check host uptime",
+        }
+        with mock.patch.object(
+            classify,
+            "run_backend_chain",
+            return_value=backends.ClassificationResult("allow", "OK", "oa", 10),
+        ) as mock_chain:
+            classify.classify_payload(cmd_payload, cfg)
+            self.assertEqual(mock_chain.call_args.kwargs.get("custom_policy_rules"), rules)
 
     def test_safe_decision_auto_approve_applies_to_llm_not_fast_allow(self) -> None:
         cfg = dict(self.config)

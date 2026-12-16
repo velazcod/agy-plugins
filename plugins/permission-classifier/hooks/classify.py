@@ -328,11 +328,19 @@ def check_fast_allow(
             "fast-allow-mcp-server",
         )
 
-    fast_allow = set(config.get("fastAllowTools") or [])
-    if tool_name in fast_allow:
+    fast_allow = {
+        str(t).strip()
+        for t in list(config.get("fastAllowTools") or [])
+        + list(config.get("extraFastAllowTools") or [])
+        if isinstance(t, str) and t.strip()
+    }
+    if tool_name in fast_allow and not facts.get("isMcpTool"):
         referenced_paths = facts.get("referencedPaths") or []
         auto_read_roots = [
-            str(r) for r in (config.get("autoApproveReadRoots") or []) if isinstance(r, str)
+            str(r)
+            for r in list(config.get("autoApproveReadRoots") or [])
+            + list(config.get("extraAutoApproveReadRoots") or [])
+            if isinstance(r, str) and r.strip()
         ]
         if (
             referenced_paths
@@ -380,6 +388,18 @@ def check_fast_allow(
             )
         if tool_name == "manage_subagents" and tool_args.get("Action") == "list":
             return ClassificationResult("allow", "Fast-allowed read-only manage_subagents.", "fast-allow")
+
+        if (
+            tool_name == "schedule"
+            and tool_args.get("DurationSeconds") is not None
+            and not tool_args.get("CronExpression")
+            and not tool_args.get("IsDaemon")
+        ):
+            return ClassificationResult(
+                "allow",
+                "Fast-allowed one-shot conversation timer schedule.",
+                "fast-allow",
+            )
 
         if (
             tool_name == "run_command"
@@ -454,11 +474,17 @@ def classify_payload(payload: dict[str, Any], config: dict[str, Any]) -> Classif
         return fast
 
     env = load_env_vars(list(config.get("envFiles") or []))
+    custom_policy_rules = [
+        str(r).strip()
+        for r in (config.get("customPolicyRules") or [])
+        if isinstance(r, str) and r.strip()
+    ]
     result = run_backend_chain(
         backends=list(config.get("backends") or []),
         state=state,
         thresholds=dict(config.get("jevThresholds") or {}),
         env=env,
+        custom_policy_rules=custom_policy_rules,
     )
     if result.decision == "allow":
         result.decision = _resolve_safe_decision(config)

@@ -6,11 +6,11 @@
 
 1. **Deterministic hard-blocks (`deny`, 0ms)**: Immediately blocks unmistakable catastrophes (`mkfs`, `dd` to `/dev/`, fork bombs, and recursive forced `rm` outside `/tmp/`).
 2. **Deterministic fast-allow (`allow` / `auto_approve`, 0ms)**:
-   - Immediately allows in-workspace or artifact-directory read-only tools, Antigravity UI/task tools (`update_focus`, `update_steps`, `list_permissions`, `manage_task` `list`/`status`/`kill`, `manage_subagents` `list`), and in-workspace or artifact-directory file edits.
+   - Immediately allows in-workspace or artifact-directory read-only tools, Antigravity UI/task/coordination tools (`update_focus`, `update_steps`, `list_permissions`, `enter_plan_mode`, `send_message`, `post_message`, one-shot non-daemon `schedule` timers, `manage_task` `list`/`status`/`kill`, `manage_subagents` `list`), and in-workspace or artifact-directory file edits.
    - Auto-approves non-secret reads inside `autoApproveReadRoots` (skills and plugins) and safe sandboxed `run_command` calls (excluding destructive or risky commands such as `rm` outside `/tmp`, `git reset`/`clean`/`push`/`rebase`/`restore`, `sudo`, `ssh`, `curl`, or pipe-to-shell).
-   - Never fast-allows any call that touches a secret path (`.env`, `secrets.env`, `~/.ssh/`, `.aws/credentials`, `.git-credentials`, `.npmrc`, `.docker/config.json`, `Keychains`, `*.pem`, `*.key`, etc., excluding `.example`/`.sample`/`.template`).
-   - Routes out-of-workspace reads outside `autoApproveReadRoots`, `read_url_content`, unsandboxed commands (`BypassSandbox: true`), denylisted sandboxed commands, out-of-workspace edits, unconfigured MCP calls, and secret-path operations to the LLM classifier.
-3. **Configurable LLM fallback chain**: Evaluates configured backends in order with a permissive-by-default policy, intervening only for destructive/irreversible actions, secret access or exfiltration, and unrequested remote or external writes. Maps `"allow"` verdicts to `safeDecision` (`"auto_approve"` by default).
+   - Never fast-allows any call that touches a secret path (`.env`, `secrets.env`, `~/.ssh/` private keys and `authorized_keys`, `.aws/credentials`, `.git-credentials`, `.npmrc`, `.docker/config.json`, `Keychains`, `*.pem`, `*.key`, etc., excluding `.example`/`.sample`/`.template` and non-secret SSH metadata like `~/.ssh/config`, `known_hosts`, and `*.pub`).
+   - Routes out-of-workspace reads outside `autoApproveReadRoots`, `read_url_content`, unsandboxed commands (`BypassSandbox: true`), denylisted sandboxed commands, out-of-workspace edits, unconfigured MCP calls, recurring/daemon `schedule` jobs, and secret-path operations to the LLM classifier.
+3. **Configurable LLM fallback chain**: Evaluates configured backends in order with a permissive-by-default policy, including subagent delegated briefs (`[Delegated task brief from parent agent]`) and silent in-command authentication (reading an API key into a variable to authenticate to a localhost, LAN, or requested service without printing or exfiltrating it). Intervenes only for destructive/irreversible actions, direct secret exposure/editing, and unrequested remote or external writes. Maps `"allow"` verdicts to `safeDecision` (`"auto_approve"` by default).
 4. **Fail-closed (`ask`)**: When `backends` is empty or every configured backend fails, times out, or returns invalid output, returns `ask` so you confirm manually.
 
 ## Antigravity Mode Synergy
@@ -125,7 +125,8 @@ TYPESAFE_AI_API_KEY=...
 ## Custom Overrides & Audit Log
 
 - Top-level keys in `$PLUGIN_DATA/config.json` or `~/.gemini/config/permission-classifier.json` shallow-merge over `config.json`.
-- Supported override keys include `safeDecision` (`"auto_approve"` or `"allow"`), `envFiles`, `fastAllowTools`, `fastAllowSandboxedCommands`, `fastAllowInWorkspaceWriteTools`, `autoApproveReadRoots`, `fastAllowMcpServers`, `jevThresholds`, `backends`, and `auditLog`.
+- Supported override keys include `safeDecision` (`"auto_approve"` or `"allow"`), `envFiles`, `fastAllowTools`, `extraFastAllowTools`, `fastAllowSandboxedCommands`, `fastAllowInWorkspaceWriteTools`, `autoApproveReadRoots`, `extraAutoApproveReadRoots`, `fastAllowMcpServers`, `customPolicyRules`, `jevThresholds`, `backends`, and `auditLog`.
+- Use `extraFastAllowTools` and `extraAutoApproveReadRoots` to extend the default lists without copying them, and `customPolicyRules` (array of plain-English rules) to add local whitelisting guidance to the classifier prompt without editing plugin code.
 - Every decision appends one JSONL record (metadata and scores only, no file bodies or secrets) to `$PLUGIN_DATA/audit.jsonl` (fallback: `~/.gemini/config/permission-classifier-audit.jsonl`).
 - Inspect `details` (`p_safe`, `p_ask`, `p_hard_block`, `p_intent_align`, `p_secret_risk`, `p_destructive`) in `audit.jsonl` before adjusting `jevThresholds`: lowering `allowMinSafeProb` (default `0.62`) reduces prompts on user-requested unsandboxed scripts, while raising it enforces stricter confirmation.
 
